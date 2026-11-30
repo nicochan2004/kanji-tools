@@ -223,6 +223,83 @@
     return raw;
   }
 
+  // --- 漢字ごとの音訓辞書による読みの区切り補正 ---
+  // 形態素の読み全体(「未来→ミライ」)を文字ごとに分けるとき、各漢字単独の読みの長さだけで
+  // 比率配分すると「ミラ|イ」のように境目がずれる。kanji-readings.json(学年漢字・常用漢字の
+  // 音読み/訓読みの語幹)を使い、全ての区切り方を列挙して「各文字の既知の読みと一致する数」が
+  // 最大のものを選ぶ。連濁(ハ→バ)・促音化(ガク→ガッ)の変形も一致とみなす。
+  let readingDictPromise = null;
+  function loadReadingDict() {
+    if (!readingDictPromise) {
+      readingDictPromise = fetch("kanji-readings.json")
+        .then((r) => (r.ok ? r.json() : {}))
+        .catch(() => ({}));
+    }
+    return readingDictPromise;
+  }
+
+  const DAKUTEN = { カ: "ガ", キ: "ギ", ク: "グ", ケ: "ゲ", コ: "ゴ", サ: "ザ", シ: "ジ", ス: "ズ", セ: "ゼ", ソ: "ゾ",
+    タ: "ダ", チ: "ヂ", ツ: "ヅ", テ: "デ", ト: "ド", ハ: "バ", ヒ: "ビ", フ: "ブ", ヘ: "ベ", ホ: "ボ" };
+  const HANDAKUTEN = { ハ: "パ", ヒ: "ピ", フ: "プ", ヘ: "ペ", ホ: "ポ" };
+
+  // その漢字の「あり得る読み」の集合(連濁・促音化の変形を含む)を返す。
+  function candidateReadings(info) {
+    const set = new Set();
+    if (!info) return set;
+    const base = [...(info[0] ? info[0].split("/") : []), ...(info[1] ? info[1].split("/") : [])];
+    base.forEach((r) => {
+      if (!r) return;
+      set.add(r);
+      const first = r[0];
+      if (DAKUTEN[first]) set.add(DAKUTEN[first] + r.slice(1));
+      if (HANDAKUTEN[first]) set.add(HANDAKUTEN[first] + r.slice(1));
+      const last = r[r.length - 1];
+      if (r.length >= 2 && "クツキチ".includes(last)) {
+        set.add(r.slice(0, -1) + "ッ");
+        if (DAKUTEN[first]) set.add(DAKUTEN[first] + r.slice(1, -1) + "ッ");
+        if (HANDAKUTEN[first]) set.add(HANDAKUTEN[first] + r.slice(1, -1) + "ッ");
+      }
+    });
+    return set;
+  }
+
+  // morae(読みのモーラ配列)をn個に区切る全ての方法を列挙し、辞書との一致数が最大の
+  // 区切りを返す。一致数が同点なら、従来の比率配分(fallback)に最も近いものを選ぶ。
+  // 辞書で全く判断できない(全文字が辞書に無い)場合はnullを返し、従来の配分に任せる。
+  function splitByDictionary(morae, segChars, dict, fallback) {
+    const n = segChars.length;
+    if (morae.length < n || n > 5) return null;
+    const cands = segChars.map((ch) => candidateReadings(dict[ch]));
+    if (cands.every((c) => c.size === 0)) return null;
+    let best = null;
+    let bestScore = -1;
+    const parts = [];
+    function rec(start, k) {
+      if (k === n - 1) {
+        parts.push(morae.slice(start).join(""));
+        evaluate();
+        parts.pop();
+        return;
+      }
+      for (let end = start + 1; end <= morae.length - (n - 1 - k); end++) {
+        parts.push(morae.slice(start, end).join(""));
+        rec(end, k + 1);
+        parts.pop();
+      }
+    }
+    function evaluate() {
+      let score = 0;
+      parts.forEach((p, i) => { if (cands[i].has(p)) score += 10; });
+      parts.forEach((p, i) => { if (p === fallback[i]) score += 1; }); // 同点時は従来の配分に近い方を優先
+      if (score > bestScore) {
+        bestScore = score;
+        best = parts.slice();
+      }
+    }
+    rec(0, 0);
+    return best;
+  }
+
   // 文字配列(1単語ぶん)を受け取り、各文字位置に対応する読みの配列を返す。
   // ひらがな(送り仮名)はそのまま、それ以外は「連続する非ひらがなのまとまり」ごとに
   // まとめてtokenizeする(1文字ずつ個別に引くと「興味」の「味」だけを見て
@@ -258,7 +335,9 @@
         } else {
           const morae = splitMorae(t.reading || "");
           const weights = await guessMoraCountsForChars(segChars);
-          const parts = distributeMorae(morae, weights);
+          const fallback = distributeMorae(morae, weights);
+          const dict = await loadReadingDict();
+          const parts = splitByDictionary(morae, segChars, dict, fallback) || fallback;
           parts.forEach((p, k) => { readings[offset + k] = p; });
         }
         offset += segChars.length;
