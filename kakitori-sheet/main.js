@@ -46,17 +46,26 @@
 
   // ①②は単語の入力欄が全く同じ構造(漢字+読み)なので、片方で打ったデータを
   // もう片方にそのまま流し込めるようにする。コピー先の既存内容は上書きされるため確認する。
-  function copyWords(fromMod, toMod, toTabKey) {
+  function copyWords(fromMod, toMod, toTabKey, transform) {
     const words = fromMod.getWords();
     if (words.length === 0) {
       alert("コピーする内容がありません。");
       return;
     }
     if (!confirm("コピー先の内容は上書きされます。よろしいですか？")) return;
-    toMod.setWords(words);
+    toMod.setWords(transform ? transform(words) : words);
     tabs.switchTo(toTabKey);
   }
 
-  p1CopyToP2Btn.addEventListener("click", () => copyWords(modules[1], modules[2], modules[2].key));
+  // ①→②では、漢字の読みは空欄にする(プレビュー・印刷とも空白)。
+  // 送り仮名(ひらがな)はそのまま読み列に反映する。
+  function blankKanjiReadings(words) {
+    return words.map((w) => ({
+      text: w.text,
+      readings: Array.from(w.text).map((ch, i) => (KD.isHiragana(ch) ? ch : "")),
+    }));
+  }
+
+  p1CopyToP2Btn.addEventListener("click", () => copyWords(modules[1], modules[2], modules[2].key, blankKanjiReadings));
   p2CopyToP1Btn.addEventListener("click", () => copyWords(modules[2], modules[1], modules[1].key));
 })();
