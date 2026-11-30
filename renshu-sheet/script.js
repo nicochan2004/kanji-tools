@@ -467,6 +467,22 @@
   inputGroupsEl.addEventListener("input", scheduleRender);
   kaiInputEl.addEventListener("input", scheduleRender);
   pdfBtn.addEventListener("click", savePdf);
+  // 入力した漢字を漢字書き取りドリル①(同一ドメインの../kakitori-sheet/)へ渡す。
+  // localStorageに保存してからドリルを開くと、ドリル側が受け取って入力欄に反映する。
+  document.getElementById("copyDrillBtn").addEventListener("click", () => {
+    const words = getWords().filter((w) => w);
+    if (words.length === 0) {
+      alert("コピーする漢字が入力されていません。");
+      return;
+    }
+    try {
+      localStorage.setItem("kanjiTools.copyToDrill1", JSON.stringify({ words, at: Date.now() }));
+    } catch (e) {
+      alert("コピーに失敗しました（ブラウザの保存機能が使えません）。");
+      return;
+    }
+    window.open("../kakitori-sheet/", "_blank");
+  });
   clearBtn.addEventListener("click", () => {
     inputGroupsEl.querySelectorAll("input").forEach((inp) => { inp.value = ""; });
     render();

@@ -313,6 +313,25 @@
     colsEl.addEventListener("input", () => { ensureEnoughSlots(); scheduleRender(); });
     rowsEl.addEventListener("input", () => { ensureEnoughSlots(); scheduleRender(); });
     addBtn.addEventListener("click", () => addSlots(SLOT_STEP));
+    importFromRenshuSheet();
+  }
+
+  // 漢字練習シート(../renshu-sheet/)からコピーされた単語があれば入力枠に流し込む。
+  // localStorage経由で1回だけ受け取って削除する。読みは空のまま渡されるので自動推定で補う。
+  function importFromRenshuSheet() {
+    let data = null;
+    try {
+      data = JSON.parse(localStorage.getItem("kanjiTools.copyToDrill1") || "null");
+      localStorage.removeItem("kanjiTools.copyToDrill1");
+    } catch (e) { return; }
+    if (!data || !Array.isArray(data.words) || data.words.length === 0) return;
+    if (Date.now() - data.at > 10 * 60 * 1000) return; // 古いデータは無視
+    setWords(data.words.map((text) => ({ text, readings: [] })));
+    unitsEl.querySelectorAll(".word-input-row").forEach((row) => {
+      const text = row.querySelector(".word-text-input").value.trim();
+      if (text) autofillReadings(row.querySelector(".yomi-inputs-container"), text);
+    });
+    scheduleRender();
   }
 
   window.KD_pattern1 = {
