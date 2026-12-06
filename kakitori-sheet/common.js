@@ -351,7 +351,98 @@
   // 「あじ」と誤読するため)。形態素の文字数と読みの文字数が一致すれば1文字ずつ、
   // 一致しなければ(「興味→キョウミ」のように)モーラ単位で各文字の音の長さの
   // 比率に応じて分配する(「興→キョウ」「味→ミ」のように)。
+  //
+  // 送り仮名つきの単語(「座った」等)は、漢字だけを切り出して解析すると文脈を失い、
+  // 音読みになってしまう(「座」→「ザ」。正しくは訓読みの「スワ」)。そのため、まず単語全体を
+  // 解析し、各形態素の読みから送り仮名ぶん(「座っ」の「ッ」等)を差し引いて漢字部分の読みだけを
+  // 取り出す。うまく対応づけできなかった場合のみ、従来の「漢字のまとまりごと」の方法に戻す。
+  const toKatakana = (s) => (s || "").replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
+
+  // 漢字(非ひらがな)のまとまり1つぶんの読みを、1文字ずつに分配する。
+  async function assignRunReadings(runChars, runReading) {
+    if (!runReading) return runChars.map(() => "");
+    if (runChars.length === 1) return [runReading];
+    const readingChars = Array.from(runReading);
+    if (runChars.length === readingChars.length) return readingChars;
+    const morae = splitMorae(runReading);
+    const weights = await guessMoraCountsForChars(runChars);
+    const fallback = distributeMorae(morae, weights);
+    const dict = await loadReadingDict();
+    return splitByDictionary(morae, runChars, dict, fallback) || fallback;
+  }
+
+  // 1つの形態素(表層形surface、カタカナ読みreading)から、各文字の読みを求める。
+  // ひらがなの文字はそのまま。漢字のまとまりの読みは、後続の送り仮名の位置でreadingを区切って得る。
+  async function readingsForToken(surfaceChars, reading) {
+    const out = new Array(surfaceChars.length).fill("");
+    // 表層形を「ひらがな/それ以外」の連続ごとの区間に分ける
+    const segs = [];
+    surfaceChars.forEach((ch, idx) => {
+      const h = isHiragana(ch);
+      const last = segs[segs.length - 1];
+      if (last && last.h === h) last.idx.push(idx);
+      else segs.push({ h, idx: [idx] });
+    });
+    const R = toKatakana(reading);
+    let ptr = 0;
+    for (let s = 0; s < segs.length; s++) {
+      const seg = segs[s];
+      const text = seg.idx.map((k) => surfaceChars[k]).join("");
+      if (seg.h) {
+        seg.idx.forEach((k) => { out[k] = surfaceChars[k]; });
+        const hk = toKatakana(text);
+        if (R.startsWith(hk, ptr)) ptr += hk.length;
+        continue;
+      }
+      let runReading;
+      const next = segs[s + 1];
+      if (next) {
+        const hk = toKatakana(next.idx.map((k) => surfaceChars[k]).join(""));
+        const isFinal = s + 1 === segs.length - 1;
+        let at = -1;
+        if (isFinal) {
+          if (R.endsWith(hk) && R.length - hk.length > ptr) at = R.length - hk.length;
+        } else {
+          at = R.indexOf(hk, ptr + 1);
+        }
+        if (at < 0) return null; // 対応づけ失敗 → 呼び出し側で従来方式に戻す
+        runReading = R.slice(ptr, at);
+        ptr = at;
+      } else {
+        runReading = R.slice(ptr);
+        ptr = R.length;
+      }
+      const runChars = seg.idx.map((k) => surfaceChars[k]);
+      const parts = await assignRunReadings(runChars, runReading);
+      seg.idx.forEach((k, n) => { out[k] = parts[n] || ""; });
+    }
+    return out;
+  }
+
   async function guessReadingsForChars(chars) {
+    if (chars.some((ch) => !isHiragana(ch)) && chars.some(isHiragana)) {
+      // 送り仮名を含む単語は、全体を解析して文脈つきで読みを求める。
+      const tokens = await guessReadingTokens(chars.join(""));
+      const surfaces = tokens.map((t) => t.surface || "").join("");
+      if (tokens.length > 0 && surfaces === chars.join("")) {
+        const readings = new Array(chars.length).fill("");
+        let offset = 0;
+        let ok = true;
+        for (const t of tokens) {
+          const segChars = Array.from(t.surface || "");
+          if (segChars.length === 0) continue;
+          const part = await readingsForToken(segChars, t.reading || "");
+          if (!part) { ok = false; break; }
+          part.forEach((r, k) => { readings[offset + k] = r; });
+          offset += segChars.length;
+        }
+        if (ok) return readings;
+      }
+    }
+    return guessReadingsByRuns(chars);
+  }
+
+  async function guessReadingsByRuns(chars) {
     const readings = new Array(chars.length).fill("");
     let i = 0;
     while (i < chars.length) {
