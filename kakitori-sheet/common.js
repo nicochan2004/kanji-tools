@@ -18,31 +18,76 @@
 
   // Promise自体を同期的にすぐキャッシュすることで、同じ文字への短時間の重複fetchを防ぐ
   // (renshu-sheetで、重複fetchのどちらかが原因不明に失敗する問題があったための対策を踏襲)。
+  // 取得順: ①同一サイト内の同梱データ(../renshu-sheet/strokes/*.json。練習シートと共用) →
+  // ②複数CDNのKanjiVG(3回まで再試行)。全て失敗した場合のみnullを返し、その失敗は
+  // キャッシュしない(次回の描画で再挑戦する。renshu-sheetと同じ対策)。
+  const LOCAL_STROKE_DIR = "../renshu-sheet/strokes/";
+  const KVG_SOURCES = [
+    KVG_BASE,
+    "https://raw.githubusercontent.com/KanjiVG/kanjivg/master/kanji/",
+    "https://fastly.jsdelivr.net/gh/KanjiVG/kanjivg/kanji/",
+  ];
+
+  async function fetchLocalStroke(ch) {
+    try {
+      const res = await fetch(`${LOCAL_STROKE_DIR}${charToHex(ch)}.json`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data && data.paths && data.paths.length ? data : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function parseKvgSvg(text) {
+    const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+    const source = doc.querySelector("svg");
+    const pathGroup = source.querySelector('g[id^="kvg:StrokePaths_"]');
+    const numberGroup = source.querySelector('g[id^="kvg:StrokeNumbers_"]');
+    if (!pathGroup) throw new Error("parse-error");
+    const viewBox = source.getAttribute("viewBox") || "0 0 109 109";
+    const paths = Array.from(pathGroup.querySelectorAll("path")).map((p) => p.getAttribute("d"));
+    const numbers = [];
+    if (numberGroup) {
+      numberGroup.querySelectorAll("text").forEach((t) => {
+        numbers.push({ transform: t.getAttribute("transform"), label: t.textContent });
+      });
+    }
+    return { viewBox, paths, numbers };
+  }
+
+  async function fetchRemoteStroke(ch) {
+    const hex = charToHex(ch);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      for (const base of KVG_SOURCES) {
+        try {
+          const res = await fetch(`${base}${hex}.svg`);
+          if (!res.ok) continue;
+          return parseKvgSvg(await res.text());
+        } catch (e) { /* 次の取得先へ */ }
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+    return null;
+  }
+
   function fetchKvg(ch) {
     if (kvgCache.has(ch)) return kvgCache.get(ch);
     const promise = (async () => {
-      try {
-        const hex = charToHex(ch);
-        const res = await fetch(`${KVG_BASE}${hex}.svg`);
-        if (!res.ok) throw new Error("not-found");
-        const text = await res.text();
-        const doc = new DOMParser().parseFromString(text, "image/svg+xml");
-        const source = doc.querySelector("svg");
-        const pathGroup = source.querySelector('g[id^="kvg:StrokePaths_"]');
-        const numberGroup = source.querySelector('g[id^="kvg:StrokeNumbers_"]');
-        if (!pathGroup) throw new Error("parse-error");
-        const viewBox = source.getAttribute("viewBox") || "0 0 109 109";
-        const paths = Array.from(pathGroup.querySelectorAll("path")).map((p) => p.getAttribute("d"));
-        const numbers = [];
-        if (numberGroup) {
-          numberGroup.querySelectorAll("text").forEach((t) => {
-            numbers.push({ transform: t.getAttribute("transform"), label: t.textContent });
-          });
-        }
-        return { viewBox, paths, numbers };
-      } catch (e) {
-        return null; // 取得失敗時はプレーンな文字表示のまま(呼び出し側でフォールバック)
+      // 互換漢字などの異体字コードは正規化した字でも試す(例: 﨑→崎)
+      const variants = [ch];
+      const nf = ch.normalize("NFKC");
+      if (nf !== ch) variants.push(nf);
+      for (const v of variants) {
+        const local = await fetchLocalStroke(v);
+        if (local) return local;
       }
+      for (const v of variants) {
+        const remote = await fetchRemoteStroke(v);
+        if (remote) return remote;
+      }
+      kvgCache.delete(ch); // 失敗はキャッシュしない
+      return null;
     })();
     kvgCache.set(ch, promise);
     return promise;

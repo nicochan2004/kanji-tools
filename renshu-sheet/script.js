@@ -4,7 +4,6 @@
   const MASU_PER_WORD = 9;
   const SENTENCE_ROWS = 25;
 
-  const KVG_BASE = "https://cdn.jsdelivr.net/gh/KanjiVG/kanjivg/kanji/";
   const kvgCache = new Map(); // char -> Promise<{viewBox, paths:[d...], numbers:[{x,y,label}]} | null>
   // render()で描画されたストローク差し替え(fetch→DOM反映)のPromiseを集約する。
   // PDF化する前にこれを全て待たないと、iPhone等では未反映のままキャンバス化されるだけでなく、
@@ -112,31 +111,76 @@
   // ある。fetchKvgが非同期処理の完了後にキャッシュへ書き込むと、同じ文字への2回目以降の
   // 呼び出しがキャッシュ未設定のうちに重複fetchしてしまい、そのどちらかが原因不明に失敗する
   // ことがあった。Promise自体を同期的にすぐキャッシュすることで重複fetchそのものを防ぐ。
+  // 取得順: ①同一サイト内の同梱データ(strokes/*.json、最も確実で速い) → ②複数CDNのKanjiVG。
+  // ②は一時的な失敗があるため3回まで再試行する。全て失敗した場合のみnullを返し、
+  // その失敗はキャッシュしない(次回の描画で再挑戦する。以前は一度の失敗が永久に残り、
+  // 「道・源・郵」などが毎回プレーンな文字表示+書き順なしになっていた)。
+  const KVG_SOURCES = [
+    "https://cdn.jsdelivr.net/gh/KanjiVG/kanjivg/kanji/",
+    "https://raw.githubusercontent.com/KanjiVG/kanjivg/master/kanji/",
+    "https://fastly.jsdelivr.net/gh/KanjiVG/kanjivg/kanji/",
+  ];
+
+  async function fetchLocalStroke(ch) {
+    try {
+      const res = await fetch(`strokes/${charToHex(ch)}.json`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data && data.paths && data.paths.length ? data : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function parseKvgSvg(text) {
+    const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+    const source = doc.querySelector("svg");
+    const pathGroup = source.querySelector('g[id^="kvg:StrokePaths_"]');
+    const numberGroup = source.querySelector('g[id^="kvg:StrokeNumbers_"]');
+    if (!pathGroup) throw new Error("parse-error");
+    const viewBox = source.getAttribute("viewBox") || "0 0 109 109";
+    const paths = Array.from(pathGroup.querySelectorAll("path")).map((p) => p.getAttribute("d"));
+    const numbers = [];
+    if (numberGroup) {
+      numberGroup.querySelectorAll("text").forEach((t) => {
+        numbers.push({ transform: t.getAttribute("transform"), label: t.textContent });
+      });
+    }
+    return { viewBox, paths, numbers };
+  }
+
+  async function fetchRemoteStroke(ch) {
+    const hex = charToHex(ch);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      for (const base of KVG_SOURCES) {
+        try {
+          const res = await fetch(`${base}${hex}.svg`);
+          if (!res.ok) continue;
+          return parseKvgSvg(await res.text());
+        } catch (e) { /* 次の取得先へ */ }
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+    return null;
+  }
+
   function fetchKvg(ch) {
     if (kvgCache.has(ch)) return kvgCache.get(ch);
     const promise = (async () => {
-      try {
-        const hex = charToHex(ch);
-        const res = await fetch(`${KVG_BASE}${hex}.svg`);
-        if (!res.ok) throw new Error("not-found");
-        const text = await res.text();
-        const doc = new DOMParser().parseFromString(text, "image/svg+xml");
-        const source = doc.querySelector("svg");
-        const pathGroup = source.querySelector('g[id^="kvg:StrokePaths_"]');
-        const numberGroup = source.querySelector('g[id^="kvg:StrokeNumbers_"]');
-        if (!pathGroup) throw new Error("parse-error");
-        const viewBox = source.getAttribute("viewBox") || "0 0 109 109";
-        const paths = Array.from(pathGroup.querySelectorAll("path")).map((p) => p.getAttribute("d"));
-        const numbers = [];
-        if (numberGroup) {
-          numberGroup.querySelectorAll("text").forEach((t) => {
-            numbers.push({ transform: t.getAttribute("transform"), label: t.textContent });
-          });
-        }
-        return { viewBox, paths, numbers };
-      } catch (e) {
-        return null; // 取得失敗時はプレーンな文字表示のまま
+      // 互換漢字などの異体字コードは正規化した字でも試す(例: 﨑→崎)
+      const variants = [ch];
+      const nf = ch.normalize("NFKC");
+      if (nf !== ch) variants.push(nf);
+      for (const v of variants) {
+        const local = await fetchLocalStroke(v);
+        if (local) return local;
       }
+      for (const v of variants) {
+        const remote = await fetchRemoteStroke(v);
+        if (remote) return remote;
+      }
+      kvgCache.delete(ch); // 失敗はキャッシュしない
+      return null;
     })();
     kvgCache.set(ch, promise);
     return promise;
